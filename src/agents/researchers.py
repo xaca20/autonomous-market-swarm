@@ -168,7 +168,7 @@ def run_tool_loop(
 
 def run_worker(spec: WorkerSpec, state: WorkerState, llm: BaseChatModel | None = None) -> dict:
     task = state["task"]
-    llm = llm or get_llm("worker")
+    llm = llm or get_llm(spec.name, fallback="worker")
     messages: list[BaseMessage] = [
         SystemMessage(content=spec.system_prompt),
         HumanMessage(content=_task_prompt(state)),

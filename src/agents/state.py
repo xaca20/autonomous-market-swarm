@@ -68,6 +68,7 @@ class AgentState(TypedDict, total=False):
     iteration: int
     supervisor_notes: str
     final_answer: str
+    stored_facts: str
 
 
 class WorkerState(TypedDict):

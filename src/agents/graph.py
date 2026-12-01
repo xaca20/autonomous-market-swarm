@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import os
+import re
 import uuid
 from typing import Callable, Literal, Optional
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send
@@ -71,7 +73,7 @@ knowledge-graph context and the research findings below.
 
 - Answer in the same language as the user's latest message.
 - Structure: short executive summary, then key insights (bullets), then risks / open questions if relevant.
-- Cite sources inline as markdown links taken from the findings. Do not invent facts, numbers or URLs.
+- Cite sources inline as [n], using the numbers from the numbered source list below. Do not invent facts, numbers or URLs.
 - If findings are missing or a worker failed, state what could not be verified.
 
 Earlier conversation (summary):
@@ -79,6 +81,9 @@ Earlier conversation (summary):
 
 Knowledge-graph context:
 {graph_context}
+
+Numbered sources:
+{sources}
 
 Research findings:
 {findings}
@@ -101,6 +106,23 @@ def format_findings(findings: list[Finding], limit: int | None = None) -> str:
     return "\n\n".join(blocks)
 
 
+def collect_sources(findings: list[Finding], limit: int = 20) -> list[str]:
+    urls: list[str] = []
+    for f in findings:
+        for u in f.get("sources") or []:
+            if u not in urls:
+                urls.append(u)
+    return urls[:limit]
+
+
+def sources_footer(answer: str, urls: list[str]) -> str:
+    # dopisujemy listę tylko dla numerów, które model faktycznie zacytował
+    used = sorted({int(n) for n in re.findall(r"\[(\d+)\]", answer) if 0 < int(n) <= len(urls)})
+    if not used:
+        return ""
+    return "\n\n**Źródła**\n" + "\n".join(f"{n}. {urls[n - 1]}" for n in used)
+
+
 def format_graph_context(ctx: Optional[GraphContext]) -> str:
     if not ctx:
         return "(not available)"
@@ -121,6 +143,7 @@ def build_graph(
     synthesizer_llm: BaseChatModel | None = None,
     summarizer_llm: BaseChatModel | None = None,
     graph_retriever: GraphRetriever | None = None,
+    knowledge_writer: Callable[[list[Finding], str], str] | None = None,
     checkpointer=None,
     max_iterations: int = MAX_ITERATIONS,
     max_parallel_tasks: int = MAX_PARALLEL_TASKS,
@@ -138,6 +161,7 @@ def build_graph(
             "iteration": 0,
             "supervisor_notes": "",
             "final_answer": "",
+            "stored_facts": "",
         }
 
     def retrieve_graph_context(state: AgentState) -> dict:
@@ -201,23 +225,42 @@ def build_graph(
         ]
 
     def synthesizer(state: AgentState) -> dict:
-        llm = synthesizer_llm or get_llm("synthesizer", temperature=0.2)
         summary, history = prepare_history(state.get("messages", []), summarize)
+        findings_text = format_findings(state.get("findings", []))
+        urls = collect_sources(state.get("findings", []))
         system = SYNTHESIZER_PROMPT.format(
+            sources="\n".join(f"{i}. {u}" for i, u in enumerate(urls, 1)) or "(none)",
             graph_context=format_graph_context(state.get("graph_context")),
-            findings=format_findings(state.get("findings", [])),
+            findings=findings_text,
             history_summary=summary or "(none)",
         )
-        answer = _content_to_text(llm.invoke([SystemMessage(content=system), *history]).content)
+        try:
+            llm = synthesizer_llm or get_llm("synthesizer", temperature=0.2)
+            answer = _content_to_text(llm.invoke([SystemMessage(content=system), *history]).content)
+            answer += sources_footer(answer, urls)
+        except Exception as exc:  # noqa: BLE001
+            # model padł, ale agenci coś zebrali: oddajemy surowe wyniki zamiast tracić turę
+            answer = (f"Nie udało się złożyć odpowiedzi (błąd modelu: {type(exc).__name__}). "
+                      f"Zebrane wyniki:\n\n{findings_text}")
         status = {f["task_id"]: f["status"] for f in state.get("findings", [])}
         plan = [{**t, "status": status.get(t["id"], t["status"])} for t in state.get("plan", [])]
         return {"final_answer": answer, "plan": plan, "messages": [AIMessage(content=answer, name="supervisor")]}
+
+    def remember(state: AgentState, config: RunnableConfig) -> dict:
+        # zapis wiedzy do grafu po odpowiedzi; można wyłączyć przez configurable["writeback"]=False
+        if knowledge_writer is None or not config.get("configurable", {}).get("writeback", True):
+            return {"stored_facts": ""}
+        try:
+            return {"stored_facts": knowledge_writer(state.get("findings", []), state["user_query"])}
+        except Exception as exc:  # noqa: BLE001 - odpowiedź już jest, błąd zapisu jej nie psuje
+            return {"stored_facts": f"Nie zapisano do grafu: {type(exc).__name__}: {exc}"}
 
     builder = StateGraph(AgentState)
     builder.add_node("start_turn", start_turn)
     builder.add_node("retrieve_graph_context", retrieve_graph_context)
     builder.add_node("supervisor", supervisor)
     builder.add_node("synthesizer", synthesizer)
+    builder.add_node("remember", remember)
     for name in WORKERS:
         builder.add_node(name, make_worker_node(name, llm=worker_llm))
         builder.add_edge(name, "supervisor")
@@ -226,7 +269,8 @@ def build_graph(
     builder.add_edge("start_turn", "retrieve_graph_context")
     builder.add_edge("retrieve_graph_context", "supervisor")
     builder.add_conditional_edges("supervisor", route_from_supervisor, [*WORKERS, "synthesizer"])
-    builder.add_edge("synthesizer", END)
+    builder.add_edge("synthesizer", "remember")
+    builder.add_edge("remember", END)
 
     if checkpointer is None:
         checkpointer = MemorySaver()
@@ -253,6 +297,18 @@ def ask(question: str, thread_id: str = "default", app=None) -> AgentState:
 if __name__ == "__main__":
     import sys
 
+    from .knowledge import build_knowledge
+
     q = " ".join(sys.argv[1:]) or "Jak wygląda rynek pojazdów elektrycznych w Polsce w 2026 roku?"
-    result = ask(q, thread_id="cli")
-    print(result["final_answer"])
+    knowledge = build_knowledge()
+    print(knowledge.status, flush=True)
+    app = build_graph(graph_retriever=knowledge.retriever, knowledge_writer=knowledge.writer)
+    config = {"configurable": {"thread_id": "cli"}, "recursion_limit": 50}
+    for chunk in app.stream({"messages": [HumanMessage(content=q)]}, config, stream_mode="updates"):
+        for node, update in chunk.items():
+            extra = f": {update['supervisor_notes']}" if node == "supervisor" and update else ""
+            print(f"[{node}]{extra}", flush=True)
+    state = app.get_state(config).values
+    print("\n" + state["final_answer"])
+    if state.get("stored_facts"):
+        print("\n" + state["stored_facts"])

@@ -146,8 +146,11 @@ class DemoSynthesizer(BaseChatModel):
         return ChatResult(generations=[ChatGeneration(message=AIMessage(content=text))])
 
 
-def build_demo_graph(**kwargs):
+def build_demo_graph(knowledge=None, **kwargs):
     enable(True)
+    if knowledge is not None:
+        kwargs.setdefault("graph_retriever", knowledge.retriever)
+        kwargs.setdefault("knowledge_writer", knowledge.writer)
     return build_graph(
         supervisor_llm=DemoSupervisor(),
         worker_llm=DemoWorker(),
@@ -161,7 +164,9 @@ if __name__ == "__main__":
 
     from langchain_core.messages import HumanMessage
 
-    app = build_demo_graph()
+    from .knowledge import build_knowledge
+
+    app = build_demo_graph(build_knowledge(demo=True))
     question = " ".join(sys.argv[1:]) or "Jak wygląda rynek pojazdów elektrycznych w Polsce?"
     cfg = {"configurable": {"thread_id": "demo-cli"}}
     result = app.invoke({"messages": [HumanMessage(content=question)]}, cfg)
